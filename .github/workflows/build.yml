@@ -1,0 +1,301 @@
+# Builds RustDesk 1.5.5 for Android arm64 with Ctrl / Alt / Esc buttons
+# at the lower left of the remote screen. RustDesk is AGPL-3.0 licensed.
+name: Build RustDesk Keys
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build.yml"
+
+env:
+  RUSTDESK_VERSION: "1.5.5"
+  RUSTDESK_COMMIT: "c8fcee54fa301850cbe22190e0c2dc38ba4f67bf"
+  OFFICIAL_APK_SHA256: "44070174170b24618cb8539355173fa2e5bb158835a408a751ac52c58baea67f"
+
+jobs:
+  bridge:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ env.RUSTDESK_COMMIT }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake curl gcc git g++ libclang-dev \
+            libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: "3.22.3"
+
+      - name: Generate the Dart bridge
+        run: |
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bridge
+          path: |
+            flutter/lib/generated_bridge.dart
+            flutter/lib/generated_bridge.freezed.dart
+          if-no-files-found: error
+
+  apk:
+    needs: bridge
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ env.RUSTDESK_COMMIT }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Add the Ctrl, Alt and Esc buttons
+        run: |
+          cat > "$RUNNER_TEMP/quick-keys.patch" <<'END_OF_PATCH'
+          diff --git a/flutter/lib/mobile/pages/remote_page.dart b/flutter/lib/mobile/pages/remote_page.dart
+          index 331be08..ceaec8a 100644
+          --- a/flutter/lib/mobile/pages/remote_page.dart
+          +++ b/flutter/lib/mobile/pages/remote_page.dart
+          @@ -546,7 +546,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
+                           ],
+                         )),
+                     body: Obx(
+          -            () => getRawPointerAndKeyBody(Overlay(
+          +            () => withQuickKeys(getRawPointerAndKeyBody(Overlay(
+                         initialEntries: [
+                           OverlayEntry(builder: (context) {
+                             return Container(
+          @@ -579,7 +579,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
+                             );
+                           })
+                         ],
+          -            )),
+          +            ))),
+                     )),
+               );
+             }
+          @@ -713,6 +713,30 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
+                 !gFFI.canvasModel.cursorEmbedded &&
+                 !gFFI.inputModel.relativeMouseMode.value;
+
+          +  bool get _showQuickKeys =>
+          +      gFFI.ffiModel.pi.isSet.isTrue &&
+          +      gFFI.ffiModel.waitForFirstImage.isFalse &&
+          +      gFFI.ffiModel.keyboard &&
+          +      !gFFI.ffiModel.viewOnly &&
+          +      !gFFI.ffiModel.isPeerAndroid &&
+          +      !_showGestureHelp &&
+          +      !keyboardVisibilityController.isVisible;
+          +
+          +  // The quick keys are a sibling of the remote pointer listener, not a child:
+          +  // neither a touch nor a physical mouse click on them reaches the remote.
+          +  Widget withQuickKeys(Widget body) => Stack(
+          +        fit: StackFit.expand,
+          +        children: [
+          +          body,
+          +          if (_showQuickKeys)
+          +            Positioned(
+          +              left: 8,
+          +              bottom: 8,
+          +              child: SafeArea(child: QuickKeys(inputModel: inputModel)),
+          +            ),
+          +        ],
+          +      );
+          +
+             // The key bar sits above the canvas, outside its gesture region: a touch on the bar must not
+             // also reach the canvas recognizers, which would send it to the remote as a mouse event.
+             // The cursor and the touch-mode virtual mouse stay above the bar, as they were inside the canvas
+          @@ -725,7 +749,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
+                     return KeyHelpTools(
+                         keyboardIsVisible: keyboardVisibilityController.isVisible &&
+                             (_showEdit || chatKeyboardRequested),
+          -              showGestureHelp: _showGestureHelp);
+          +              showGestureHelp: _showGestureHelp,
+          +              quickKeysVisible: _showQuickKeys);
+                   }),
+                   if (showCursorPaint) CursorPaint(widget.id),
+                   if (gFFI.ffiModel.touchMode)
+          @@ -1000,15 +1025,66 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
+             // }
+           }
+
+          +/// Small Ctrl / Alt / Esc buttons that stay on screen without the keyboard.
+          +/// Ctrl and Alt stay on until tapped again; Esc is sent once per tap.
+          +class QuickKeys extends StatelessWidget {
+          +  final InputModel inputModel;
+          +
+          +  const QuickKeys({Key? key, required this.inputModel}) : super(key: key);
+          +
+          +  Widget _button(String text, VoidCallback onTap, {bool active = false}) {
+          +    return Padding(
+          +      padding: const EdgeInsets.only(right: 6),
+          +      child: Material(
+          +        color: active ? MyTheme.accent : const Color(0x99000000),
+          +        borderRadius: BorderRadius.circular(8),
+          +        child: InkWell(
+          +          // Keep focus on the remote page, or a physical keyboard stops working.
+          +          canRequestFocus: false,
+          +          borderRadius: BorderRadius.circular(8),
+          +          onTap: onTap,
+          +          child: SizedBox(
+          +            width: 52,
+          +            height: 44,
+          +            child: Center(
+          +              child: Text(text,
+          +                  style: const TextStyle(color: Colors.white, fontSize: 14)),
+          +            ),
+          +          ),
+          +        ),
+          +      ),
+          +    );
+          +  }
+          +
+          +  @override
+          +  Widget build(BuildContext context) {
+          +    return Obx(() => Row(
+          +          mainAxisSize: MainAxisSize.min,
+          +          children: [
+          +            _button('Ctrl', () => inputModel.ctrl = !inputModel.ctrl,
+          +                active: inputModel.ctrl),
+          +            _button('Alt', () => inputModel.alt = !inputModel.alt,
+          +                active: inputModel.alt),
+          +            _button('Esc', () => inputModel.inputKey('VK_ESCAPE')),
+          +          ],
+          +        ));
+          +  }
+          +}
+          +
+           class KeyHelpTools extends StatefulWidget {
+             final bool keyboardIsVisible;
+             final bool showGestureHelp;
+
+          +  /// Ctrl and Alt are already shown by [QuickKeys], so they need not open the bar.
+          +  final bool quickKeysVisible;
+          +
+             /// need to show by external request, etc [keyboardIsVisible] or [changeTouchMode]
+             bool get requestShow => keyboardIsVisible || showGestureHelp;
+
+             KeyHelpTools(
+          -      {required this.keyboardIsVisible, required this.showGestureHelp});
+          +      {required this.keyboardIsVisible,
+          +      required this.showGestureHelp,
+          +      this.quickKeysVisible = false});
+
+             @override
+             State<KeyHelpTools> createState() => _KeyHelpToolsState();
+          @@ -1062,8 +1138,9 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
+             Widget build(BuildContext context) {
+               final keyboard = HardwareKeyboard.instance;
+               // Keep touch selections visible without physical modifiers opening the bar.
+          -    final hasTouchModifier = (inputModel.ctrl && !keyboard.isControlPressed) ||
+          -        (inputModel.alt && !keyboard.isAltPressed) ||
+          +    final hasTouchModifier = (!widget.quickKeysVisible &&
+          +            ((inputModel.ctrl && !keyboard.isControlPressed) ||
+          +                (inputModel.alt && !keyboard.isAltPressed))) ||
+                   (inputModel.shift && !keyboard.isShiftPressed) ||
+                   (inputModel.command && !keyboard.isMetaPressed);
+               if (!_pin && !hasTouchModifier && !widget.requestShow) {
+          diff --git a/flutter/lib/models/input_model.dart b/flutter/lib/models/input_model.dart
+          index f782b94..47fa20b 100644
+          --- a/flutter/lib/models/input_model.dart
+          +++ b/flutter/lib/models/input_model.dart
+          @@ -413,8 +413,13 @@ class InputModel {
+
+             // keyboard
+             var shift = false;
+          -  var ctrl = false;
+          -  var alt = false;
+          +  // Observable, so the on-screen quick keys always show the real state.
+          +  final _ctrl = false.obs;
+          +  bool get ctrl => _ctrl.value;
+          +  set ctrl(bool v) => _ctrl.value = v;
+          +  final _alt = false.obs;
+          +  bool get alt => _alt.value;
+          +  set alt(bool v) => _alt.value = v;
+             var command = false;
+
+             final ToReleaseRawKeys toReleaseRawKeys = ToReleaseRawKeys();
+          END_OF_PATCH
+          git apply "$RUNNER_TEMP/quick-keys.patch"
+
+      - name: Give it its own name, so it installs next to the official app
+        run: |
+          sed -i 's/applicationId "com.carriez.flutter_hbb"/applicationId "com.carriez.flutter_hbb.keys"/' flutter/android/app/build.gradle
+          sed -i 's/signingConfigs.release/signingConfigs.debug/g' flutter/android/app/build.gradle
+          sed -i 's/android:label="RustDesk"/android:label="RustDesk Keys"/' flutter/android/app/src/main/AndroidManifest.xml
+          sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g' flutter/android/gradle.properties
+          grep -q 'flutter_hbb.keys' flutter/android/app/build.gradle
+
+      - name: Take the native libraries from the official APK
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/official.apk" \
+            "https://github.com/rustdesk/rustdesk/releases/download/${RUSTDESK_VERSION}/rustdesk-${RUSTDESK_VERSION}-aarch64-signed.apk"
+          echo "${OFFICIAL_APK_SHA256}  $RUNNER_TEMP/official.apk" | sha256sum -c -
+          mkdir -p flutter/android/app/src/main/jniLibs/arm64-v8a
+          unzip -j "$RUNNER_TEMP/official.apk" \
+            lib/arm64-v8a/librustdesk.so lib/arm64-v8a/libc++_shared.so \
+            -d flutter/android/app/src/main/jniLibs/arm64-v8a
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge
+          path: flutter/lib
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: "3.24.5"
+
+      # Keeps the same signing key between builds, so a new build can update an old one.
+      - uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3
+        with:
+          path: ~/.android/debug.keystore
+          key: signing-key
+
+      - name: Build the APK
+        run: |
+          git -C "$(dirname "$(dirname "$(which flutter)")")" apply \
+            "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          cd flutter
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+            "$GITHUB_WORKSPACE/rustdesk-keys-${RUSTDESK_VERSION}-arm64.apk"
+
+      - name: Publish the APK on the Releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${GITHUB_RUN_NUMBER}" "rustdesk-keys-${RUSTDESK_VERSION}-arm64.apk" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "RustDesk Keys ${RUSTDESK_VERSION}" \
+            --notes "Unofficial build of RustDesk ${RUSTDESK_VERSION} for Android arm64 with Ctrl, Alt and Esc buttons."
